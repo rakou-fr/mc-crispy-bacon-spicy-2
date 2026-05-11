@@ -10,12 +10,10 @@ const HISTORY_FILE = path.join(DATA_DIR, 'history.json');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 const REPORTS_FILE = path.join(DATA_DIR, 'reports.json');
 
-// Ensure data directory exists
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
 let mainWindow;
 let botRunning = false;
-let botProcess = null;
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -60,7 +58,7 @@ function appendLog(level, message, detail = '') {
   const entry = {
     id: Date.now(),
     timestamp: new Date().toISOString(),
-    level, // 'info' | 'success' | 'warn' | 'error'
+    level,
     message,
     detail,
   };
@@ -82,12 +80,10 @@ function getOrInitStats() {
 
 // ─── IPC Handlers ───────────────────────────────────────────────────────────
 
-// Window controls
 ipcMain.on('window:minimize', () => mainWindow.minimize());
 ipcMain.on('window:maximize', () => { mainWindow.isMaximized() ? mainWindow.unmaximize() : mainWindow.maximize(); });
 ipcMain.on('window:close', () => mainWindow.close());
 
-// Auth
 ipcMain.handle('auth:verify', async (_, { id, password }) => {
   const crypto = require('crypto');
   const hash = crypto.createHash('sha256').update(password).digest('hex');
@@ -96,7 +92,6 @@ ipcMain.handle('auth:verify', async (_, { id, password }) => {
     const data = await res.json();
     return data.hash === hash;
   } catch {
-    // Fallback: local credentials for dev
     const config = readJSON(CONFIG_FILE, {});
     if (config.devPassword) {
       return crypto.createHash('sha256').update(config.devPassword).digest('hex') === hash;
@@ -105,12 +100,11 @@ ipcMain.handle('auth:verify', async (_, { id, password }) => {
   }
 });
 
-// Config
 ipcMain.handle('config:get', () => readJSON(CONFIG_FILE, {
   restaurantId: '',
   dailyTarget: 10,
   schedule: { start: '09:00', end: '21:00', intervalMin: 45, intervalMax: 90 },
-  orderType: '1', // Borne = 1 par défaut
+  orderType: '1',
   devPassword: 'admin',
 }));
 
@@ -120,20 +114,10 @@ ipcMain.handle('config:save', (_, config) => {
   return true;
 });
 
-// Stats
 ipcMain.handle('stats:today', () => getOrInitStats());
-
-// Logs
-ipcMain.handle('logs:get', (_, limit = 200) => {
-  const logs = readJSON(LOGS_FILE, []);
-  return logs.slice(0, limit);
-});
+ipcMain.handle('logs:get', (_, limit = 200) => readJSON(LOGS_FILE, []).slice(0, limit));
 ipcMain.handle('logs:clear', () => { writeJSON(LOGS_FILE, []); return true; });
-
-// History
 ipcMain.handle('history:get', () => readJSON(HISTORY_FILE, []));
-
-// Reports
 ipcMain.handle('reports:get', () => readJSON(REPORTS_FILE, []));
 
 ipcMain.handle('reports:generate', () => {
@@ -165,7 +149,6 @@ function buildDailyStats(history) {
   return Object.values(map).sort((a, b) => b.date.localeCompare(a.date));
 }
 
-// Bot control
 ipcMain.handle('bot:start', async () => {
   if (botRunning) return { ok: false, message: 'Bot déjà en cours' };
   botRunning = true;
@@ -185,12 +168,9 @@ ipcMain.handle('bot:stop', () => {
 
 ipcMain.handle('bot:status', () => ({ running: botRunning }));
 
-// ─── Bot Logic ───────────────────────────────────────────────────────────────
+// ─── Bot Loop ────────────────────────────────────────────────────────────────
 
 async function runBotCycle(config) {
-  const stats = getOrInitStats();
-  stats.target = config.dailyTarget || 10;
-
   while (botRunning) {
     const freshStats = getOrInitStats();
     if (freshStats.completed >= (config.dailyTarget || 10)) {
@@ -200,7 +180,6 @@ async function runBotCycle(config) {
       break;
     }
 
-    // Check schedule
     const now = new Date();
     const [startH, startM] = (config.schedule?.start || '09:00').split(':').map(Number);
     const [endH, endM] = (config.schedule?.end || '21:00').split(':').map(Number);
@@ -233,7 +212,6 @@ async function runBotCycle(config) {
       mainWindow?.webContents.send('stats:updated', getOrInitStats());
     }
 
-    // Random interval between surveys
     const min = (config.schedule?.intervalMin || 45) * 60 * 1000;
     const max = (config.schedule?.intervalMax || 90) * 60 * 1000;
     const wait = Math.floor(Math.random() * (max - min) + min);
@@ -244,116 +222,192 @@ async function runBotCycle(config) {
   }
 }
 
+// ─── Survey ──────────────────────────────────────────────────────────────────
+
 async function runSurvey(config) {
-  let puppeteer, browser, page;
+  let browser;
   const startTime = Date.now();
 
+  // Helper : cliquer sur un bouton de navigation ET attendre la page suivante
+  // Doit être appelé avec Promise.all pour éviter les race conditions
+  async function goNext(page) {
+    await Promise.all([
+      page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 20000 }),
+      page.click('button[name="forward_main-pager"]'),
+    ]);
+    await randomDelay(600, 1200);
+  }
+
+  // Helper : tenter un click sur un sélecteur, sans planter si absent
+  async function tryClick(page, selector) {
+    try { await page.click(selector); } catch { /* champ absent sur ce parcours */ }
+  }
+
+  // Helper : tenter un type sur un sélecteur
+  async function tryType(page, selector, text) {
+    try {
+      await page.click(selector, { clickCount: 3 }); // sélectionner le contenu existant
+      await page.type(selector, String(text));
+    } catch { /* champ absent */ }
+  }
+
   try {
-    puppeteer = require('puppeteer');
+    const puppeteer = require('puppeteer');
     browser = await puppeteer.launch({
       headless: false,
       args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
     });
-    page = await browser.newPage();
-    await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
+    const page = await browser.newPage();
+    await page.setUserAgent(
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+    );
     await page.setViewport({ width: 1280, height: 800 });
 
-    // PAGE 1 — Intro
-    appendLog('info', '📄 Page 1/9 - Introduction');
-    await page.goto('https://survey2.medallia.eu/?hellomcdo', { waitUntil: 'networkidle2', timeout: 30000 });
+    // ── PAGE 1 : Introduction ──────────────────────────────────────────────
+    appendLog('info', '📄 Page 1 — Introduction');
+    await page.goto('https://survey2.medallia.eu/?hellomcdo', {
+      waitUntil: 'networkidle2',
+      timeout: 30000,
+    });
     await randomDelay(1500, 3000);
-    await page.click('[data-action="forward_main-pager"], button[name="forward_main-pager"], input[name="forward_main-pager"]');
-    await page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 });
-
-    // PAGE 2 — Âge (15-24 ans = formValue 2)
-    appendLog('info', '📄 Page 2/9 - Âge');
+    // Bouton "Commencer l'enquête" (id=buttonBegin)
+    await Promise.all([
+      page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 20000 }),
+      page.click('#buttonBegin'),
+    ]);
     await randomDelay(800, 1500);
+
+    // ── PAGE 2 : Âge ─────────────────────────────────────────────────────
+    appendLog('info', '📄 Page 2 — Âge');
+    // value="2" = "Entre 15 et 24 ans"
     await page.click('input[name="onf_q_mc_q_age"][value="2"]');
-    await randomDelay(500, 1000);
-    await page.click('[name="forward_main-pager"]');
-    await page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 });
+    await randomDelay(500, 900);
+    await goNext(page);
 
-    // PAGE 3 — Date, heure, n° restaurant
-    appendLog('info', '📄 Page 3/9 - Infos ticket');
-    await randomDelay(800, 1500);
-    const today = new Date();
-    const yearMonth = `${today.getFullYear()}${String(today.getMonth() + 1).padStart(2, '0')}`;
-    const day = today.getDate();
-    await page.select('select[name="cal_q_mc_q_dateYearMonth"]', yearMonth).catch(() => {});
-    await randomDelay(300, 600);
-    await page.select('select[name="cal_q_mc_q_dateDay"]', String(day)).catch(() => {});
-    // Heure aléatoire entre 11h-13h ou 18h-20h
-    const hours = Math.random() > 0.5
-      ? String(Math.floor(Math.random() * 3) + 11)
-      : String(Math.floor(Math.random() * 3) + 18);
-    const minutes = ['00', '15', '30', '45'][Math.floor(Math.random() * 4)];
-    await page.type('input[name*="time"], input[name*="heure"]', `${hours}:${minutes}`).catch(() => {});
-    // Numéro de restaurant
+    // ── PAGE 3 : Date / Heure / N° restaurant ────────────────────────────
+    appendLog('info', '📄 Page 3 — Infos ticket');
+
+    // Heure actuelle décalée de -5 à -20 minutes (simule une visite récente)
+    const now = new Date();
+    const offsetMinutes = Math.floor(Math.random() * 16) + 5; // entre 5 et 20 min
+    const visitTime = new Date(now.getTime() - offsetMinutes * 60 * 1000);
+
+    const dd = String(visitTime.getDate()).padStart(2, '0');
+    const mm = String(visitTime.getMonth() + 1).padStart(2, '0');
+    const yyyy = String(visitTime.getFullYear());
+    const dateStr = `${dd}/${mm}/${yyyy}`; // format DD/MM/YYYY attendu par Medallia
+
+    const hourStr = String(visitTime.getHours()).padStart(2, '0');
+    const minuteStr = String(visitTime.getMinutes()).padStart(2, '0');
+
+    // ── Date : champ texte DD/MM/YYYY ──
+    // Attendre que le champ de date soit présent (rendu par React)
+    await page.waitForSelector('input[name="cal_q_mc_q_date"]', { timeout: 10000 });
+    await page.click('input[name="cal_q_mc_q_date"]');
+    await randomDelay(300, 500);
+    // Vider le champ puis taper la date caractère par caractère
+    await page.keyboard.down('Control');
+    await page.keyboard.press('a');
+    await page.keyboard.up('Control');
+    await page.keyboard.press('Backspace');
+    await page.type('input[name="cal_q_mc_q_date"]', dateStr, { delay: 80 });
+    await randomDelay(400, 700);
+
+    // ── Heure ──
+    await page.waitForSelector('input[name="spl_rng_q_mc_q_hour"]', { timeout: 10000 });
+    await page.click('input[name="spl_rng_q_mc_q_hour"]', { clickCount: 3 });
+    await page.keyboard.press('Backspace');
+    await page.type('input[name="spl_rng_q_mc_q_hour"]', hourStr, { delay: 80 });
+    await randomDelay(300, 500);
+
+    // ── Minute ──
+    await page.waitForSelector('input[name="spl_rng_q_mc_q_minute"]', { timeout: 10000 });
+    await page.click('input[name="spl_rng_q_mc_q_minute"]', { clickCount: 3 });
+    await page.keyboard.press('Backspace');
+    await page.type('input[name="spl_rng_q_mc_q_minute"]', minuteStr, { delay: 80 });
+    await randomDelay(300, 500);
+
+    // ── Numéro de restaurant ──
     if (config.restaurantId) {
-      await page.type('input[name*="restaurant"], input[name*="store"]', config.restaurantId).catch(() => {});
+      await page.waitForSelector('input[name="spl_rng_q_mc_q_idrestaurant"]', { timeout: 10000 });
+      await page.click('input[name="spl_rng_q_mc_q_idrestaurant"]', { clickCount: 3 });
+      await page.keyboard.press('Backspace');
+      await page.type('input[name="spl_rng_q_mc_q_idrestaurant"]', String(config.restaurantId), { delay: 100 });
     }
-    await randomDelay(500, 1000);
-    await page.click('[name="forward_main-pager"]');
-    await page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 });
 
-    // PAGE 4 — Lieu de commande (Borne = 1)
-    appendLog('info', '📄 Page 4/9 - Lieu de commande');
-    await randomDelay(800, 1500);
-    const orderType = config.orderType || '1';
+    await randomDelay(500, 900);
+    await goNext(page);
+
+    // ── PAGE 4 : Lieu de commande ─────────────────────────────────────────
+    appendLog('info', '📄 Page 4 — Lieu de commande');
+    const orderType = config.orderType || '1'; // 1 = borne
     await page.click(`input[name="onf_q_where_did_you_place_your_order"][value="${orderType}"]`);
-    await randomDelay(500, 1000);
-    await page.click('[name="forward_main-pager"]');
-    await page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 });
+    await randomDelay(500, 900);
+    await goNext(page);
 
-    // (Pages 5-6 intermédiaires — skip si présentes)
-    // PAGE 5 — Satisfaction globale (Très satisfait = 1)
-    appendLog('info', '📄 Page 5/9 - Satisfaction globale');
-    await randomDelay(1000, 2000);
-    await page.click('input[name="onf_q_feedback_m_based_upon_this_visit_to_this_6"][value="1"]').catch(() => {});
-    await randomDelay(500, 1000);
-    await page.click('[name="forward_main-pager"]').catch(() => {});
-    await page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }).catch(() => {});
+    // ── PAGE 5 : Satisfaction globale + textarea raison ───────────────────
+    appendLog('info', '📄 Page 5 — Satisfaction globale');
+    // value="1" = meilleure note (Très satisfait)
+    await tryClick(page, 'input[name="onf_q_feedback_m_based_upon_this_visit_to_this_6"][value="1"]');
+    await randomDelay(400, 800);
 
-    // PAGE 6 — Grille qualité (tout à 1 = meilleure note)
-    appendLog('info', '📄 Page 6/9 - Grille qualité');
-    await randomDelay(1000, 2000);
+    // FIX : le textarea est obligatoire si la note est excellente, il faut le remplir
+    const positiveComments = [
+      'Très bon service, commande rapide et correcte.',
+      'Personnel accueillant, restaurant propre, je reviendrai.',
+      'Excellent repas, tout était conforme à ma commande.',
+      'Service rapide et efficace, produits de qualité.',
+      'Très satisfait de ma visite, rien à redire.',
+    ];
+    const comment = positiveComments[Math.floor(Math.random() * positiveComments.length)];
+    try {
+      await page.waitForSelector('textarea[name="spl_q_feedback_m_why_are_you_saying_this"]', { timeout: 3000 });
+      await page.click('textarea[name="spl_q_feedback_m_why_are_you_saying_this"]');
+      await page.type('textarea[name="spl_q_feedback_m_why_are_you_saying_this"]', comment, { delay: 40 });
+      await randomDelay(300, 600);
+    } catch { /* le textarea peut être absent selon la note */ }
+
+    await randomDelay(500, 900);
+    await goNext(page);
+
+    // ── PAGE 6 : Grille qualité (6 critères, 1 = meilleure note) ─────────
+    appendLog('info', '📄 Page 6 — Grille qualité');
+    // FIX : 4 vrais noms de champs confirmés par les pages capturées
     const grids = [
-      'onf_q_mc_q_friendliness_crew',
       'onf_q_mc_q_quality_of_food_and_drink',
       'onf_q_feedback_m_the_exterior_aspect_of_the_res',
       'onf_q_mc_q_speed_service',
+      'onf_q_mc_q_friendliness_crew',
     ];
     for (const g of grids) {
-      await page.click(`input[name="${g}"][value="1"]`).catch(() => {});
-      await randomDelay(200, 400);
+      await tryClick(page, `input[name="${g}"][value="1"]`);
+      await randomDelay(200, 450);
     }
-    await randomDelay(500, 1000);
-    await page.click('[name="forward_main-pager"]').catch(() => {});
-    await page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }).catch(() => {});
+    await randomDelay(500, 900);
+    await goNext(page);
 
-    // PAGE 7 — Commande exacte ? (Oui = 1)
-    appendLog('info', '📄 Page 7/9 - Commande exacte');
-    await randomDelay(800, 1500);
-    await page.click('input[name="onf_q_feedback_m_was_your_order_accurate"][value="1"]').catch(() => {});
-    await randomDelay(500, 1000);
-    await page.click('[name="forward_main-pager"]').catch(() => {});
-    await page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }).catch(() => {});
+    // ── PAGE 7 : Commande exacte ? ────────────────────────────────────────
+    appendLog('info', '📄 Page 7 — Commande exacte');
+    // value="1" = Oui
+    await tryClick(page, 'input[name="onf_q_feedback_m_was_your_order_accurate"][value="1"]');
+    await randomDelay(500, 900);
+    await goNext(page);
 
-    // PAGE 8 — Problème ? (Non = 2)
-    appendLog('info', '📄 Page 8/9 - Problème rencontré');
-    await randomDelay(800, 1500);
-    await page.click('input[name="onf_q_feedback_m_did_you_experience_a_problem_d"][value="2"]').catch(() => {});
-    await randomDelay(500, 1000);
+    // ── PAGE 8 : Problème rencontré ? ─────────────────────────────────────
+    appendLog('info', '📄 Page 8 — Problème rencontré');
+    // value="2" = Non
+    await tryClick(page, 'input[name="onf_q_feedback_m_did_you_experience_a_problem_d"][value="2"]');
+    await randomDelay(500, 900);
+    await goNext(page);
 
-    // Finish button on this page (finishButton)
-    await page.click('[name="forward_main-pager"]').catch(() => {});
-    await page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }).catch(() => {});
-
-    // Confirmation page
-    appendLog('info', '📄 Page 9/9 - Confirmation');
-    const finalUrl = page.url();
+    // ── PAGE 9 : Confirmation ─────────────────────────────────────────────
+    appendLog('info', '📄 Page 9 — Confirmation');
     const finalContent = await page.content();
-    const success = finalContent.includes('remercions') || finalContent.includes('participation') || finalContent.includes('100%');
+    const success =
+      finalContent.includes('remercions') ||
+      finalContent.includes('participation') ||
+      finalContent.includes('100%') ||
+      finalContent.includes('terminé');
 
     await browser.close();
     return { success, duration: Date.now() - startTime };
@@ -363,6 +417,8 @@ async function runSurvey(config) {
     return { success: false, error: err.message, duration: Date.now() - startTime };
   }
 }
+
+// ─── Utilities ───────────────────────────────────────────────────────────────
 
 function recordHistory(status, restaurantId, error = null) {
   const history = readJSON(HISTORY_FILE, []);
